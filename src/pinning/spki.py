@@ -40,7 +40,7 @@ def parse_pin(text):
     if not isinstance(text, str) or not text.startswith("sha256:"):
         raise ValueError("pins start with the sha256 prefix")
     digest = text[len("sha256:"):]
-    if len(digest) < 64:
+    if len(digest) != 64:
         raise ValueError("pins carry exactly thirty two bytes of hex")
     if any(char not in _HEX for char in digest):
         raise ValueError("pins are lowercase hex")
@@ -65,7 +65,7 @@ def parse_policy(doc):
     if not isinstance(doc, dict) or set(doc) != POLICY_KEYS:
         raise ValueError("a policy carries the seven expected fields")
     out = {"name": _hostname(doc["name"], "the policy name")}
-    out["pins"] = _pin_list(doc["pins"], "pins", 1)
+    out["pins"] = _pin_list(doc["pins"], "pins", 2)
     out["backup_pins"] = _pin_list(doc["backup_pins"], "backup_pins", 0)
     for key in FLAGS:
         if not isinstance(doc[key], bool):
@@ -79,6 +79,9 @@ def parse_policy(doc):
     if not isinstance(expires, int) or isinstance(expires, bool) or expires < 1:
         raise ValueError("expires is a positive clock reading")
     out["expires"] = expires
+    for pin in out["backup_pins"]:
+        if pin in out["pins"]:
+            raise ValueError("backup pins stay apart from the primary pins")
     return out
 
 
@@ -97,6 +100,9 @@ def parse_chain(certs):
         if not isinstance(raw["ca"], bool):
             raise ValueError("ca is a boolean")
         out.append({"subject": subject, "issuer": issuer, "spki": parse_pin(raw["spki"]), "ca": raw["ca"]})
+    for index in range(len(out) - 1):
+        if out[index]["issuer"] != out[index + 1]["subject"]:
+            raise ValueError("each certificate issuer names the next subject")
     return out
 
 
@@ -105,13 +111,15 @@ def match_host(policy, host):
     name = policy["name"]
     if host == name:
         return True
-    if policy["include_subdomains"] and host.endswith(name):
+    if policy["include_subdomains"] and host.endswith("." + name):
         return True
     return False
 
 
 def _verdict(policy, reason, pin=None):
     """Shape one verdict, softening blocks under report only policies."""
+    if policy["report_only"]:
+        return {"verdict": "report", "reason": reason, "pin": pin}
     return {"verdict": "block", "reason": reason, "pin": pin}
 
 
@@ -127,10 +135,12 @@ def evaluate(policy, host, chain, now):
         raise ValueError("now is an integer clock reading")
     if not match_host(policy, host):
         return {"verdict": "pass", "reason": "host outside the policy", "pin": None}
-    if now > policy["expires"]:
+    if now >= policy["expires"]:
         return _verdict(policy, "expired")
+    if not chain[-1]["ca"]:
+        return _verdict(policy, "incomplete chain")
     pinned = set(policy["pins"]) | set(policy["backup_pins"])
-    for cert in chain[:1]:
+    for cert in chain:
         if cert["spki"] in pinned:
             return {"verdict": "pass", "reason": "pinned", "pin": cert["spki"]}
     return _verdict(policy, "pin mismatch")
@@ -157,7 +167,7 @@ def advance_pin_check(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("pin stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "parsed":
